@@ -43,6 +43,7 @@ class SystemTest {
       { name: 'Resumable Generation Checkpoints', test: () => this.testResumableGenerationCheckpoints() },
       { name: 'API Validation and Security', test: () => this.testAPIValidationAndSecurity() },
       { name: 'Publishing Safety', test: () => this.testPublishingSafety() },
+      { name: 'Finished Video Import', test: () => this.testFinishedVideoImport() },
       { name: 'Scheduled Upload Lead and Quota Deferral', test: () => this.testScheduledUploadLeadAndQuota() },
       { name: 'Multi-Provider Credential Validation', test: () => this.testCredentialValidation() },
       { name: 'AI Text Service Token Compatibility', test: () => this.testAITextServiceTokenParams() },
@@ -2652,6 +2653,148 @@ class SystemTest {
     }
 
     this.logger.info('Publishing safety test completed successfully');
+  }
+
+  async testFinishedVideoImport() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { ImportProductionService } = require('./utils/import-production-service');
+    const { OperatorService } = require('./utils/operator-service');
+    const { PublishingSchedulingAgent } = require('./agents/publishing-scheduling-agent');
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-import-'));
+    const root = path.join(directory, 'channel', 'videos');
+    const db = new Database();
+    db.dbPath = path.join(directory, 'import.db');
+    await db.initialize();
+    const operator = new OperatorService(db);
+    const importer = new ImportProductionService(db, { operator, importRoot: root, dataRoot: path.join(directory, 'data') });
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(32, 1)]);
+    const publishAt = new Date(Date.now() + 3 * 86400000).toISOString();
+    const script = `# Why tides happen\n\n${'The Moon pulls on the oceans and the Earth turns beneath that bulge. '.repeat(6)}`;
+    const makeFolder = async (name, metadata, extra = {}) => {
+      const folder = path.join(root, name);
+      await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(path.join(folder, 'metadata.json'), JSON.stringify(metadata));
+      await fs.writeFile(path.join(folder, 'final.mp4'), extra.video || mp4);
+      await fs.writeFile(path.join(folder, 'voice.mp3'), Buffer.from('ID3-audio'));
+      await fs.writeFile(path.join(folder, 'script.md'), script);
+      await fs.writeFile(path.join(folder, 'captions.srt'), '1\n00:00:00,000 --> 00:00:04,000\nHello\n\n2\n00:00:04,000 --> 00:09:41,500\nBye\n');
+      await fs.writeFile(path.join(folder, 'thumb_a.png'), Buffer.from('png-a'));
+      await fs.writeFile(path.join(folder, 'thumb_b.png'), Buffer.from('png-b'));
+      await fs.writeFile(path.join(folder, 'assets_licenses.md'), '- clip 1: Pexels license, https://www.pexels.com/video/1/\n');
+      return folder;
+    };
+    const metadata = {
+      title: 'Why Tides Happen Twice a Day',
+      description: 'The Moon, the Sun and the spinning Earth explained with real tide data.\n\n00:00 Intro\n02:10 The bulge',
+      tags: ['tides', 'moon', 'ocean science'],
+      publishAt,
+      containsSyntheticMedia: false,
+      sources: [{ url: 'https://oceanservice.noaa.gov/facts/twotides.html', title: 'NOAA: two tides', status: 'verified', sourceType: 'official' }],
+      claims: [{ text: 'Most coasts see two high tides a day', sourceUrls: ['https://oceanservice.noaa.gov/facts/twotides.html'], status: 'supported' }]
+    };
+    const expectError = async (promise, status, label) => {
+      try {
+        await promise;
+      } catch (error) {
+        if (error.status === status) return;
+        throw new Error(`${label}: expected ${status}, got ${error.status} ${error.message}`);
+      }
+      throw new Error(`${label}: import was accepted`);
+    };
+
+    try {
+      const folder = await makeFolder('2026-12-05_why-tides', metadata);
+      const result = await importer.importFolder(folder, {});
+      if (result.productionId !== 'prod_import_2026-12-05_why-tides' || result.reviewStatus !== 'needs_review') {
+        throw new Error(`Import did not reach review: ${result.reviewStatus} ${result.quality.blockingFailures.join(',')}`);
+      }
+      const bundle = await db.getProductionBundle(result.productionId);
+      const copiedVideo = bundle.assets.finalVideo.path;
+      if (!copiedVideo.startsWith(path.join(directory, 'data', 'imports', result.productionId)) || bundle.assets.finalVideo.simulated) {
+        throw new Error('The imported MP4 was not copied into the data folder');
+      }
+      if (Number(bundle.estimated_duration) !== 582 || bundle.scenes.length !== 1 || bundle.scenes[0].narrationStatus !== 'current') {
+        throw new Error('The imported production has the wrong duration or scene manifest');
+      }
+      if (bundle.provenance.status !== 'verified' || bundle.provenance.containsSyntheticMedia !== false) {
+        throw new Error('Imported sources, claims or the synthetic-media flag were not carried into the Evidence Desk');
+      }
+      const variants = bundle.editorData.packagingExperiment?.thumbnailVariants || [];
+      if (variants.length !== 2 || bundle.editorData.publishTime !== publishAt) {
+        throw new Error('Both thumbnails and the publish time were not offered for review');
+      }
+      const quality = await operator.runQualityChecks({ ...bundle, scenes: bundle.scenes }, {});
+      if (!quality.passed) throw new Error(`An imported production failed quality checks: ${quality.blockingFailures.join(', ')}`);
+
+      const publishing = new PublishingSchedulingAgent(db, {});
+      const schedule = await publishing.scheduleContent({
+        ...bundle,
+        scheduledPublishTime: bundle.scheduled_publish_time,
+        assets: { ...bundle.assets, thumbnail: { ...bundle.assets.thumbnail, path: variants[1].path } },
+        containsSyntheticMedia: bundle.provenance.containsSyntheticMedia
+      });
+      if (!schedule || schedule.metadata.slug !== '2026-12-05_why-tides' || !schedule.metadata.captions?.path ||
+        !schedule.metadata.thumbnail.path.endsWith('thumb_b.png')) {
+        throw new Error('An imported production could not be scheduled with its captions, slug and chosen thumbnail');
+      }
+
+      await expectError(importer.importFolder(folder, {}), 409, 'Re-import');
+
+      const claimed = await makeFolder('pending-claims', {
+        ...metadata, title: 'Tides With Unchecked Claims',
+        claims: [{ text: 'Tides are getting higher every year', sourceUrls: [] }]
+      });
+      const pending = await importer.importFolder(claimed, {});
+      if (pending.reviewStatus !== 'needs_attention' || !pending.quality.blockingFailures.includes('provenance')) {
+        throw new Error('An unsupported imported claim did not block approval');
+      }
+
+      await expectError(importer.importFolder(await makeFolder('no-flag', { ...metadata, containsSyntheticMedia: undefined }), {}), 400, 'Missing disclosure flag');
+      await expectError(importer.importFolder(await makeFolder('past', { ...metadata, publishAt: '2020-01-01T00:00:00Z' }), {}), 400, 'Past publishAt');
+      await expectError(importer.importFolder(await makeFolder('not-mp4', metadata, { video: Buffer.from('not a video file at all') }), {}), 400, 'Non-MP4 video');
+      const linked = await makeFolder('linked', metadata);
+      await fs.rm(path.join(linked, 'voice.mp3'));
+      await fs.symlink(path.join(directory, 'import.db'), path.join(linked, 'voice.mp3'));
+      await expectError(importer.importFolder(linked, {}), 400, 'Symlinked narration');
+      const outside = path.join(directory, 'outside');
+      await fs.mkdir(outside);
+      await expectError(importer.importFolder(outside, {}), 403, 'Folder outside IMPORT_ROOT');
+      await expectError(importer.importFolder('relative/folder', {}), 400, 'Relative folder');
+      const disabled = new ImportProductionService(db, { operator, importRoot: '' });
+      await expectError(disabled.importFolder(folder, {}), 503, 'Import without IMPORT_ROOT');
+
+      const { YouTubeAutomationAgent } = require('./index');
+      const agent = new YouTubeAutomationAgent();
+      agent.db = db;
+      agent.operator = operator;
+      agent.importer = importer;
+      agent.isInitialized = true;
+      agent.setupAPI();
+      const server = await new Promise(resolve => {
+        const running = agent.app.listen(0, () => resolve(running));
+      });
+      try {
+        const { port } = server.address();
+        const post = folderPath => fetch(`http://127.0.0.1:${port}/api/content/import`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folder: folderPath })
+        });
+        const created = await post(await makeFolder('via-api', { ...metadata, title: 'Tides Imported Over HTTP' }));
+        const body = await created.json();
+        if (created.status !== 201 || body.result?.productionId !== 'prod_import_via-api' || body.result.reviewStatus !== 'needs_review') {
+          throw new Error(`The import route did not create a reviewable production: ${created.status} ${JSON.stringify(body).slice(0, 200)}`);
+        }
+        const refused = await post(outside);
+        if (refused.status !== 403) throw new Error('The import route accepted a folder outside IMPORT_ROOT');
+      } finally {
+        await new Promise(resolve => server.close(resolve));
+      }
+    } finally {
+      await db.close();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+
+    this.logger.info('Finished video import test completed successfully');
   }
 
   async testScheduledUploadLeadAndQuota() {

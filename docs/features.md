@@ -9,6 +9,7 @@ Detailed walkthroughs of each part of YouTube Automation Agent. For installation
 - [Scene Repair Studio and narration](#scene-repair-studio-and-narration)
 - [Shorts Repurposing Studio](#shorts-repurposing-studio)
 - [Evidence desk](#evidence-desk)
+- [Finished video import](#finished-video-import)
 - [Discoverability preflight](#discoverability-preflight)
 - [Learning loop](#learning-loop)
 - [Controlled growth experiments](#controlled-growth-experiments)
@@ -79,6 +80,24 @@ Every production has an **Evidence desk** inside Review Studio. Autonomous resea
 A claim can be approved only when it links to a verified source. Unsupported claims remain blocking, and an intentional waiver requires a reviewer note. Productions with no externally verifiable factual claims are marked as not requiring provenance review. The separate factual-review and media-rights attestations remain required before scheduling.
 
 Use the altered or synthetic media control only when the video contains realistic content that requires YouTube disclosure. The selected value is preserved in the publishing queue and included in the YouTube upload request.
+
+## Finished video import
+
+Bring in a video rendered by another tool, such as MoneyPrinterTurbo, and send it through the same review, Evidence Desk, approval, scheduling, and publishing gates as a generated one. Set `IMPORT_ROOT` to the folder that holds finished videos; the route is disabled without it, and only folders inside it can be imported. Then call `POST /api/content/import` with `{ "folder": "/absolute/path/to/IMPORT_ROOT/2026-12-05_my-topic" }`.
+
+The folder uses fixed file names, and nothing else in it is read. Links and empty files are rejected, and files are copied into `data/imports/<productionId>/` so the production stays self-contained:
+
+| File | Required | Use |
+| --- | --- | --- |
+| `metadata.json` | Yes | `title`, `description` (include chapters), `tags`, `publishAt` (future ISO time), and `containsSyntheticMedia` (`true` or `false`, never inferred). Optional: `topic`, `angle`, `slug`, `categoryId`, `defaultLanguage`, `privacyStatus`, `voiceProvider`, `durationSeconds`, `sources` and `claims` in the Evidence Desk format (`claims[].sourceUrls` link to `sources[].url`). |
+| `final.mp4` | Yes | The video, checked for an MP4 signature. |
+| `voice.mp3` | Yes | Narration (`voice.wav` or `voice.m4a` also work). |
+| `script.md` | Yes | The full script, at least 200 characters. |
+| `captions.srt` | No | Uploaded to YouTube as captions; its last timestamp sets the duration when `durationSeconds` is absent. |
+| `thumb_a.png`, `thumb_b.png` | No | `.png` or `.jpg`. With both, Review Studio offers an A/B thumbnail choice. |
+| `assets_licenses.md` | No | License notes for footage and music, kept with the production. |
+
+The import lands in Review Studio as one locked scene. Pending claims block approval until they are linked to verified sources, and approval still requires the factual review and media-rights confirmations. Re-importing the same folder returns `409` with the existing production ID.
 
 ## Discoverability preflight
 

@@ -187,6 +187,7 @@ curl -X POST http://localhost:3456/api/content/:contentId/approve \
 | --- | --- | --- |
 | GET | `/api/recipes` | List built-in viral channel recipes, caption styles, and supported dubbing languages |
 | POST | `/api/ingest-url` | Ingest a public GitHub repo, article URL, or pasted text into a structured brief |
+| POST | `/api/content/import` | Import a finished video folder (`{ "folder": "/abs/path" }`, inside `IMPORT_ROOT`) into Review Studio; see [Finished video import](features.md#finished-video-import) |
 | GET | `/api/opportunities` | List Content Opportunity Radar items (competitor outliers & audience demand) |
 | POST | `/api/opportunities/scan` | Run a quota-budgeted outlier, audience-demand, and search scan |
 | POST | `/api/opportunities/:id/approve` | Approve an opportunity (`confirmed: true`) to promote into backlog & Operator planning |
