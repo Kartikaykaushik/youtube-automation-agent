@@ -81,6 +81,7 @@ class PublishingSchedulingAgent {
           containsSyntheticMedia: productionData.containsSyntheticMedia === true,
           contentType: productionData.contentType || 'long_form',
           sourceProductionId: productionData.sourceProductionId || productionData.id,
+          slug: productionData.strategy?.slug || null,
           shortClipId: productionData.shortClipId || null
         },
         createdAt: new Date().toISOString()

@@ -21,6 +21,7 @@ const { AnonymousTelemetry } = require('./utils/anonymous-telemetry');
 const { ProductionReadinessService } = require('./utils/production-readiness-service');
 const { GenerationRecoveryService, GENERATION_STAGES } = require('./utils/generation-recovery-service');
 const { ProvenanceService } = require('./utils/provenance-service');
+const { ImportProductionService } = require('./utils/import-production-service');
 const { SceneRepairService } = require('./utils/scene-repair-service');
 const { ShortsRepurposingService } = require('./utils/shorts-repurposing-service');
 const { AudienceEngagementService } = require('./utils/audience-engagement-service');
@@ -1411,6 +1412,34 @@ class YouTubeAutomationAgent {
     });
 
     // ── URL / GitHub Repo / Blog Ingest ───────────────────────────────────
+    // Import a video finished elsewhere (for example MoneyPrinterTurbo) from a
+    // folder under IMPORT_ROOT. It enters Review Studio like a generated one.
+    this.app.post('/api/content/import', protect, async (req, res) => {
+      try {
+        if (!this.importer) {
+          this.importer = new ImportProductionService(this.db, {
+            operator: this.operator,
+            logger: this.logger,
+            dataRoot: path.resolve(__dirname, 'data')
+          });
+        }
+        const profile = await this.db.getChannelProfile() || {};
+        const result = await this.importer.importFolder(req.body?.folder, profile);
+        return res.status(201).json({
+          success: true,
+          result: {
+            productionId: result.productionId,
+            reviewStatus: result.reviewStatus,
+            qualityScore: result.quality.score,
+            blockingFailures: result.quality.blockingFailures,
+            content: this.decorateContentBundle(result.bundle)
+          }
+        });
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message, code: error.code });
+      }
+    });
+
     this.app.post('/api/ingest-url', protect, async (req, res) => {
       try {
         const rawUrl = String(req.body?.url || '').trim();
