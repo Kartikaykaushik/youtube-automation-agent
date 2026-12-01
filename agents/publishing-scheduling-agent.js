@@ -5,6 +5,34 @@ const path = require('path');
 const { Logger } = require('../utils/logger');
 const { assertValidYouTubeMetadata } = require('../utils/youtube-metadata-validator');
 
+// Upload this long before publishTime so the video reaches YouTube as private
+// with publishAt set. UPLOAD_LEAD_MINUTES=0 uploads at publish time instead.
+const DEFAULT_UPLOAD_LEAD_MINUTES = 1440;
+const QUOTA_REASONS = new Set(['quotaExceeded', 'dailyLimitExceeded', 'uploadLimitExceeded']);
+const QUOTA_RESET_MARGIN_MS = 5 * 60 * 1000;
+// YouTube Data API v3 quota units per call.
+const QUOTA_COST = { videosInsert: 1600, thumbnailsSet: 50, captionsInsert: 400 };
+const UPLOAD_LOG_HEADER = ['date_utc', 'slug', 'video_id', 'publish_at_local', 'privacy', 'synthetic_media', 'quota_units', 'status'];
+
+function csvField(value) {
+  const text = String(value ?? '');
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function formatLocalTime(value, timeZone) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit'
+    }).formatToParts(date).map(part => [part.type, part.value]));
+    return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${timeZone}`;
+  } catch (_error) {
+    return date.toISOString();
+  }
+}
+
 class PublishingSchedulingAgent {
   constructor(db, credentials) {
     this.db = db;
@@ -160,6 +188,10 @@ class PublishingSchedulingAgent {
       try {
         uploadResult = await this.uploadToYouTube(scheduleEntry, options);
       } catch (error) {
+        if (this.isQuotaExceeded(error)) {
+          await this.deferForQuota(scheduleEntry, error);
+          throw error;
+        }
         if (scheduleEntry.uploadAttempted && this.isUploadOutcomeUnknown(error)) {
           scheduleEntry.status = 'reconciliation_required';
           scheduleEntry.error = 'Upload outcome is unknown; verify the YouTube channel before retrying';
@@ -176,19 +208,31 @@ class PublishingSchedulingAgent {
         throw error;
       }
       
-      // Update database
+      // Update database. A future publishAt means YouTube holds the video
+      // private until then, so record the go-live time rather than the upload
+      // time: analytics windows and learning snapshots start from it.
+      const uploadedAt = new Date().toISOString();
+      const goesLiveAt = uploadResult.publishAt || null;
       scheduleEntry.status = 'published';
-      scheduleEntry.publishedAt = new Date().toISOString();
+      scheduleEntry.publishedAt = goesLiveAt || uploadedAt;
       scheduleEntry.youtubeId = uploadResult.id;
       scheduleEntry.youtubeUrl = `https://www.youtube.com/watch?v=${uploadResult.id}`;
+      scheduleEntry.metadata = { ...scheduleEntry.metadata, uploadedAt, publishAt: goesLiveAt };
+      if (scheduleEntry.metadata.quotaRetryAfter) delete scheduleEntry.metadata.quotaRetryAfter;
       
       await this.db.updateScheduleEntry(scheduleEntry);
       await this.syncShortStatus(scheduleEntry, 'published');
+      await this.appendUploadLog(scheduleEntry, goesLiveAt ? 'scheduled' : 'uploaded', {
+        privacyStatus: uploadResult.privacyStatus,
+        quotaUnits: uploadResult.quotaUnits
+      });
       
       // Remove from queue
       this.publishQueue = this.publishQueue.filter(entry => entry.productionId !== scheduleEntry.productionId);
       
-      this.logger.success(`Content published: ${scheduleEntry.youtubeUrl}`);
+      this.logger.success(goesLiveAt
+        ? `Content uploaded privately; YouTube publishes it at ${goesLiveAt}: ${scheduleEntry.youtubeUrl}`
+        : `Content published: ${scheduleEntry.youtubeUrl}`);
       return scheduleEntry;
     } catch (error) {
       this.logger.error('Failed to publish content:', error);
@@ -245,16 +289,22 @@ class PublishingSchedulingAgent {
     await this.db.updateScheduleEntry(scheduleEntry);
     
     // Upload thumbnail
+    let quotaUnits = QUOTA_COST.videosInsert;
     if (metadata.thumbnail && metadata.thumbnail.path) {
-      await this.uploadThumbnail(videoId, metadata.thumbnail.path);
+      if (await this.uploadThumbnail(videoId, metadata.thumbnail.path)) quotaUnits += QUOTA_COST.thumbnailsSet;
     }
     
     // Upload captions
     if (metadata.captions && metadata.captions.path) {
-      await this.uploadCaptions(videoId, metadata.captions.path);
+      if (await this.uploadCaptions(videoId, metadata.captions.path)) quotaUnits += QUOTA_COST.captionsInsert;
     }
     
-    return videoUpload.data;
+    return {
+      ...videoUpload.data,
+      publishAt: videoMetadata.status.publishAt || null,
+      privacyStatus: videoMetadata.status.privacyStatus,
+      quotaUnits
+    };
   }
 
   async isNarrationReady(audio = {}) {
@@ -267,6 +317,83 @@ class PublishingSchedulingAgent {
       return stats.isFile() && stats.size > 0;
     } catch (_error) {
       return false;
+    }
+  }
+
+  uploadLeadMs() {
+    const raw = process.env.UPLOAD_LEAD_MINUTES;
+    const minutes = raw === undefined || raw === '' ? DEFAULT_UPLOAD_LEAD_MINUTES : Number(raw);
+    return Number.isFinite(minutes) && minutes > 0 ? minutes * 60000 : 0;
+  }
+
+  isQuotaExceeded(error) {
+    const details = [
+      ...(Array.isArray(error?.errors) ? error.errors : []),
+      ...(Array.isArray(error?.response?.data?.error?.errors) ? error.response.data.error.errors : [])
+    ];
+    return details.some(detail => QUOTA_REASONS.has(detail?.reason));
+  }
+
+  nextQuotaReset(now = new Date()) {
+    // YouTube Data API quotas reset at midnight Pacific Time.
+    const pacificClock = date => {
+      const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Los_Angeles', hourCycle: 'h23',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+      }).formatToParts(date).map(part => [part.type, Number(part.value)]));
+      return parts.hour * 3600 + parts.minute * 60 + parts.second;
+    };
+    const elapsed = pacificClock(now);
+    let reset = new Date(now.getTime() - now.getMilliseconds() + (86400 - elapsed) * 1000);
+    // A DST change makes that day 23 or 25 hours long; land on local midnight.
+    const drift = pacificClock(reset);
+    if (drift >= 12 * 3600) reset = new Date(reset.getTime() + (86400 - drift) * 1000);
+    else if (drift > 0) reset = new Date(reset.getTime() - drift * 1000);
+    return new Date(reset.getTime() + QUOTA_RESET_MARGIN_MS);
+  }
+
+  async deferForQuota(scheduleEntry, error) {
+    const retryAfter = this.nextQuotaReset().toISOString();
+    scheduleEntry.status = 'scheduled';
+    scheduleEntry.uploadAttempted = false;
+    scheduleEntry.metadata = { ...scheduleEntry.metadata, quotaRetryAfter: retryAfter };
+    scheduleEntry.error = `YouTube API quota is exhausted; upload queued until ${retryAfter}`;
+    await this.db.updateScheduleEntry(scheduleEntry);
+    await this.syncShortStatus(scheduleEntry, 'scheduled', scheduleEntry.error);
+    await this.appendUploadLog(scheduleEntry, 'quota_deferred', { quotaUnits: 0 });
+    if (new Date(scheduleEntry.publishTime).getTime() < new Date(retryAfter).getTime()) {
+      this.logger.warn(`${scheduleEntry.title || scheduleEntry.productionId}: the publish time passes before the quota resets, so it will upload as ${scheduleEntry.metadata.privacyStatus || process.env.DEFAULT_PRIVACY_STATUS || 'private'} without publishAt. Pick a new publish time.`);
+    }
+    error.code = 'QUOTA_EXCEEDED';
+    error.status = 429;
+    error.retryAfter = retryAfter;
+    error.message = scheduleEntry.error;
+  }
+
+  async appendUploadLog(scheduleEntry, status, details = {}) {
+    const logPath = process.env.UPLOAD_LOG_PATH;
+    if (!logPath) return;
+    const timeZone = process.env.UPLOAD_LOG_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const meta = scheduleEntry.metadata || {};
+    const row = [
+      new Date().toISOString(),
+      meta.slug || scheduleEntry.productionId || '',
+      scheduleEntry.youtubeId || '',
+      formatLocalTime(scheduleEntry.publishTime, timeZone),
+      details.privacyStatus || meta.privacyStatus || process.env.DEFAULT_PRIVACY_STATUS || 'private',
+      meta.containsSyntheticMedia === true ? 'true' : 'false',
+      details.quotaUnits ?? '',
+      status
+    ];
+    try {
+      const resolved = path.resolve(logPath);
+      await fs.mkdir(path.dirname(resolved), { recursive: true });
+      let exists = true;
+      try { await fs.access(resolved); } catch (_error) { exists = false; }
+      const lines = exists ? '' : `${UPLOAD_LOG_HEADER.join(',')}\n`;
+      await fs.appendFile(resolved, `${lines}${row.map(csvField).join(',')}\n`);
+    } catch (error) {
+      this.logger.warn(`Could not write the upload log: ${error.message}`);
     }
   }
 
@@ -334,8 +461,10 @@ class PublishingSchedulingAgent {
       });
       
       this.logger.info(`Thumbnail uploaded for video: ${videoId}`);
+      return true;
     } catch (error) {
       this.logger.error(`Failed to upload thumbnail: ${error.message}`);
+      return false;
     }
   }
 
@@ -410,17 +539,29 @@ class PublishingSchedulingAgent {
       });
       
       this.logger.info(`Captions uploaded for video: ${videoId}`);
+      return true;
     } catch (error) {
       this.logger.error(`Failed to upload captions: ${error.message}`);
+      return false;
     }
   }
 
   async processPublishQueue() {
     const now = new Date();
+    const nowMs = now.getTime();
+    const leadMs = this.uploadLeadMs();
     const scheduled = this.publishQueue
       .filter(entry => entry.status === 'scheduled')
       .sort((a, b) => new Date(a.publishTime) - new Date(b.publishTime));
-    const readyToPublish = scheduled.filter(entry => new Date(entry.publishTime) <= now);
+    // Upload ahead of the publish time so YouTube receives a private video with
+    // publishAt set, and the operator can still pull it before it goes live.
+    const isDeferred = entry => {
+      const retryAfter = new Date(entry.metadata?.quotaRetryAfter || 0).getTime();
+      return Number.isFinite(retryAfter) && retryAfter > nowMs;
+    };
+    const readyToPublish = scheduled.filter(entry =>
+      new Date(entry.publishTime).getTime() - leadMs <= nowMs && !isDeferred(entry)
+    );
 
     if (readyToPublish.length === 0) {
       if (scheduled.length > 0) {
@@ -441,6 +582,11 @@ class PublishingSchedulingAgent {
         if (error.code === 'READINESS_BLOCKED') {
           this.logger.warn(error.message);
           continue;
+        }
+        if (error.code === 'QUOTA_EXCEEDED') {
+          // Every other upload would hit the same exhausted quota today.
+          this.logger.warn(`${error.message}. Remaining uploads wait for the quota reset.`);
+          break;
         }
         this.logger.error(`Failed to auto-publish ${entry.title}:`, error);
         // Mark as failed but don't stop processing other items

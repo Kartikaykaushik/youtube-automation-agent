@@ -181,6 +181,8 @@ The scheduler starts with `npm start` and uses the server's local time.
 | Sundays at 08:00 | Weekly strategy review |
 | Saturdays at 03:00 | Database maintenance |
 
+Scheduled videos upload ahead of their publish time (`UPLOAD_LEAD_MINUTES`, default 1440) as private with YouTube's `publishAt` set, so YouTube makes them public on time and you can still pull one in YouTube Studio before it goes live. After that upload, change the publish time in YouTube Studio rather than in the dashboard. If YouTube reports `quotaExceeded`, `dailyLimitExceeded`, or `uploadLimitExceeded`, the video stays scheduled, the rest of that run stops, and uploads resume five minutes after the next Pacific-time midnight, when the quota resets. Set `UPLOAD_LOG_PATH` to append each upload and deferral to a CSV file.
+
 Recommendations require at least two real measurements, and format or style comparisons require at least two videos in each compared group.
 
 ## Activation measurement and privacy
