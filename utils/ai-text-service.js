@@ -113,11 +113,30 @@ class AITextService {
     if (provider && PROVIDERS[provider] && (apiKey || PROVIDERS[provider].local)) {
       const preset = PROVIDERS[provider];
       const effectiveBaseURL = customBaseURL || (preset.baseURLEnvKey ? process.env[preset.baseURLEnvKey] : null) || preset.baseURL;
+      // The walkthrough saves a placeholder key for LM Studio / vLLM. A gateway
+      // such as OmniRoute or FreeLLMAPI needs a real bearer token, so prefer
+      // LOCAL_LLM_API_KEY when it is set.
+      const localKey = provider === 'local_llm' ? process.env.LOCAL_LLM_API_KEY : null;
       return this._initOpenAICompatible(
         { ...preset, baseURL: effectiveBaseURL },
-        apiKey || (preset.local ? 'local-no-key' : ''),
+        localKey || apiKey || (preset.local ? 'local-no-key' : ''),
         model || process.env.AI_MODEL
       );
+    }
+
+    // AI_TEXT_PROVIDER pins the text provider when several keys are present,
+    // e.g. OPENAI_API_KEY kept for images while text goes through a local gateway.
+    const pinned = (process.env.AI_TEXT_PROVIDER || '').trim();
+    if (pinned) {
+      if (pinned === 'gemini') {
+        if (process.env.GEMINI_API_KEY) {
+          return this._initGemini(process.env.GEMINI_API_KEY, process.env.GEMINI_MODEL || process.env.AI_MODEL);
+        }
+      } else if (PROVIDERS[pinned]) {
+        const initialised = this._initFromEnv(pinned, PROVIDERS[pinned]);
+        if (initialised) return initialised;
+      }
+      this.logger.warn(`AI_TEXT_PROVIDER=${pinned} is not configured; falling back to automatic selection`);
     }
 
     if (credentials.openai?.apiKey) {
@@ -129,18 +148,8 @@ class AITextService {
     }
 
     for (const [id, preset] of Object.entries(PROVIDERS)) {
-      const envVal = process.env[preset.envKey];
-      const localBaseVal = preset.local && preset.baseURLEnvKey ? process.env[preset.baseURLEnvKey] : null;
-      if (envVal || localBaseVal) {
-        const effectiveBaseURL = localBaseVal || preset.baseURL;
-        const effectiveKey = preset.local ? (process.env.LOCAL_LLM_API_KEY || 'local-no-key') : envVal;
-        const envModel =
-          (id === 'openai' ? process.env.OPENAI_MODEL : null) ||
-          (id === 'ollama' ? process.env.OLLAMA_MODEL : null) ||
-          (id === 'local_llm' ? process.env.LOCAL_LLM_MODEL : null) ||
-          process.env.AI_MODEL;
-        return this._initOpenAICompatible({ ...preset, baseURL: effectiveBaseURL }, effectiveKey, envModel);
-      }
+      const initialised = this._initFromEnv(id, preset);
+      if (initialised) return initialised;
     }
 
     const geminiKey = credentials.gemini?.apiKey || process.env.GEMINI_API_KEY;
@@ -149,6 +158,23 @@ class AITextService {
     }
 
     this.logger.warn('No AI text provider configured — text generation unavailable');
+  }
+
+  // Initialise one provider from its environment variables. Returns true when
+  // the provider's key (or, for local providers, its base URL) is set.
+  _initFromEnv(id, preset) {
+    const envVal = process.env[preset.envKey];
+    const localBaseVal = preset.local && preset.baseURLEnvKey ? process.env[preset.baseURLEnvKey] : null;
+    if (!envVal && !localBaseVal) return false;
+    const effectiveBaseURL = localBaseVal || preset.baseURL;
+    const effectiveKey = preset.local ? (process.env.LOCAL_LLM_API_KEY || 'local-no-key') : envVal;
+    const envModel =
+      (id === 'openai' ? process.env.OPENAI_MODEL : null) ||
+      (id === 'ollama' ? process.env.OLLAMA_MODEL : null) ||
+      (id === 'local_llm' ? process.env.LOCAL_LLM_MODEL : null) ||
+      process.env.AI_MODEL;
+    this._initOpenAICompatible({ ...preset, baseURL: effectiveBaseURL }, effectiveKey, envModel);
+    return true;
   }
 
   _initOpenAICompatible(preset, apiKey, model) {
