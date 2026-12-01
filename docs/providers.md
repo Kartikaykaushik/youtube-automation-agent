@@ -17,9 +17,11 @@ Pick one in the walkthrough, or set its key in `.env`. The SDK base URL is confi
 | **DeepSeek** | `deepseek-flash` (default, DeepSeek-V4.1-Flash), `deepseek-v4-pro` | [platform.deepseek.com](https://platform.deepseek.com/api_keys) | `DEEPSEEK_API_KEY` |
 | **MiniMax** | `MiniMax-M3.1-Flash` (default), `MiniMax-M3` | [platform.minimax.io](https://platform.minimax.io/user-center/basic-information/interface-key) | `MINIMAX_TEXT_API_KEY` |
 | **Ollama (100% Local)** | `llama3.3` (default), `qwen2.5:14b`, `qwen2.5:7b`, `gemma3`, `mistral` | No API key ([ollama.com](https://ollama.com)) | `OLLAMA_MODEL`, `OLLAMA_BASE_URL` |
-| **Local OpenAI-Compatible** | `local-model` (default — LM Studio, vLLM, llama.cpp) | No API key ([lmstudio.ai](https://lmstudio.ai)) | `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL` |
+| **Local OpenAI-Compatible** | `local-model` (default — LM Studio, vLLM, llama.cpp, or a local gateway such as OmniRoute / FreeLLMAPI) | No API key for LM Studio; a gateway's own key goes in `LOCAL_LLM_API_KEY` | `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_LLM_API_KEY` |
 
 Anthropic Claude is available through OpenRouter (`anthropic/claude-fable-5.2`, `anthropic/claude-sonnet-5.5`, `anthropic/claude-opus-5.5`). OpenRouter, Kimi, MiMo, GLM, DeepSeek, MiniMax, Ollama, and Local OpenAI-Compatible cover scripts only. Add a Gemini, OpenAI, ElevenLabs, or local TTS endpoint (`KOKORO_TTS_URL` / `EDGE_TTS_VOICE` / `PIPER_MODEL_PATH`) for narration, and Pexels/Pixabay (`PEXELS_API_KEY` / `PIXABAY_API_KEY`) for free stock B-roll.
+
+**Which text provider wins.** A provider saved in the walkthrough is used first. Otherwise the first key found in the table order above is used, so an `OPENAI_API_KEY` kept only for images also takes over text. Set `AI_TEXT_PROVIDER` (for example `AI_TEXT_PROVIDER=local_llm`) to pin the text provider; if the pinned provider has no key, selection falls back to the table order and logs a warning.
 
 > **MiniMax keys:** Text generation uses `MINIMAX_TEXT_API_KEY`; video generation uses `MINIMAX_API_KEY`. They are separate on purpose so existing Gemini users with a MiniMax H3 video key aren't silently switched to MiniMax text.
 

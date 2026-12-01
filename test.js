@@ -2778,7 +2778,11 @@ class SystemTest {
     const manager = new CredentialManager();
 
     // Isolate the test from any API keys set in the environment
-    const envKeys = [...Object.values(PROVIDERS).map(p => p.envKey), 'GEMINI_API_KEY', 'MINIMAX_API_KEY'];
+    const envKeys = [
+      ...Object.values(PROVIDERS).map(p => p.envKey),
+      'GEMINI_API_KEY', 'MINIMAX_API_KEY', 'AI_TEXT_PROVIDER', 'AI_MODEL',
+      'LOCAL_LLM_API_KEY', 'LOCAL_LLM_MODEL', 'OPENAI_MODEL'
+    ];
     const savedEnv = {};
     for (const key of envKeys) {
       savedEnv[key] = process.env[key];
@@ -2823,6 +2827,40 @@ class SystemTest {
       const minimaxText = new AITextService({});
       if (minimaxText.providerName !== 'MiniMax' || minimaxText.model !== PROVIDERS.minimax.defaultModel) {
         throw new Error('MINIMAX_TEXT_API_KEY did not select MiniMax text generation');
+      }
+      delete process.env.MINIMAX_TEXT_API_KEY;
+
+      // AI_TEXT_PROVIDER routes text through a local gateway (OmniRoute,
+      // FreeLLMAPI) even when OPENAI_API_KEY is kept for image generation.
+      process.env.OPENAI_API_KEY = 'sk-images-only';
+      process.env.LOCAL_LLM_BASE_URL = 'http://127.0.0.1:20128/v1';
+      process.env.LOCAL_LLM_API_KEY = 'gateway-test-key';
+      process.env.LOCAL_LLM_MODEL = 'yt-cheap';
+      const unpinned = new AITextService({});
+      if (unpinned.providerName !== 'OpenAI') {
+        throw new Error('Without AI_TEXT_PROVIDER, OPENAI_API_KEY should still win (unchanged default)');
+      }
+      process.env.AI_TEXT_PROVIDER = 'local_llm';
+      const pinned = new AITextService({});
+      if (pinned.providerName !== PROVIDERS.local_llm.name || pinned.model !== 'yt-cheap'
+        || pinned.client.apiKey !== 'gateway-test-key'
+        || !String(pinned.client.baseURL).startsWith('http://127.0.0.1:20128/v1')) {
+        throw new Error('AI_TEXT_PROVIDER=local_llm did not route text through the gateway');
+      }
+      process.env.AI_TEXT_PROVIDER = 'kimi';
+      const fallback = new AITextService({});
+      if (fallback.providerName !== 'OpenAI') {
+        throw new Error('An unconfigured AI_TEXT_PROVIDER should fall back to automatic selection');
+      }
+      delete process.env.AI_TEXT_PROVIDER;
+
+      // A walkthrough-saved local provider stores a placeholder key; the real
+      // gateway token comes from LOCAL_LLM_API_KEY.
+      const saved = new AITextService({
+        aiProvider: { provider: 'local_llm', apiKey: 'local-llm', baseURL: 'http://127.0.0.1:20128/v1', model: 'yt-cheap' }
+      });
+      if (saved.client.apiKey !== 'gateway-test-key') {
+        throw new Error('Saved local_llm provider ignored LOCAL_LLM_API_KEY');
       }
     } finally {
       for (const key of envKeys) {
