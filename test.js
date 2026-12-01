@@ -43,6 +43,7 @@ class SystemTest {
       { name: 'Resumable Generation Checkpoints', test: () => this.testResumableGenerationCheckpoints() },
       { name: 'API Validation and Security', test: () => this.testAPIValidationAndSecurity() },
       { name: 'Publishing Safety', test: () => this.testPublishingSafety() },
+      { name: 'Scheduled Upload Lead and Quota Deferral', test: () => this.testScheduledUploadLeadAndQuota() },
       { name: 'Multi-Provider Credential Validation', test: () => this.testCredentialValidation() },
       { name: 'AI Text Service Token Compatibility', test: () => this.testAITextServiceTokenParams() },
       { name: 'Placeholder Scheduling Guard', test: () => this.testPlaceholderSchedulingGuard() },
@@ -2651,6 +2652,125 @@ class SystemTest {
     }
 
     this.logger.info('Publishing safety test completed successfully');
+  }
+
+  async testScheduledUploadLeadAndQuota() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { PublishingSchedulingAgent } = require('./agents/publishing-scheduling-agent');
+    const saved = {
+      UPLOAD_LEAD_MINUTES: process.env.UPLOAD_LEAD_MINUTES,
+      UPLOAD_LOG_PATH: process.env.UPLOAD_LOG_PATH,
+      UPLOAD_LOG_TIMEZONE: process.env.UPLOAD_LOG_TIMEZONE
+    };
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yaa-upload-lead-'));
+    const audio = {
+      intentionalSilence: true,
+      silenceReason: 'This test fixture is intentionally silent.',
+      silenceConfirmedAt: new Date().toISOString()
+    };
+    const entry = (id, minutesAhead) => ({
+      id: `schedule-${id}`, productionId: `prod-${id}`, title: `Video ${id}`, status: 'scheduled',
+      publishTime: new Date(Date.now() + minutesAhead * 60000).toISOString(),
+      metadata: {
+        audio, slug: `slug-${id}`, privacyStatus: 'private', containsSyntheticMedia: true,
+        seo: { title: `Video ${id}`, description: 'A scheduled upload used by the system test.', tags: ['test'] },
+        video: { path: 'fixture.mp4' }, thumbnail: { path: 'thumb.png' }
+      }
+    });
+    const makeAgent = (insert) => {
+      const updates = [];
+      const agent = new PublishingSchedulingAgent({ updateScheduleEntry: async item => updates.push({ ...item }) }, {});
+      agent.youtube = { videos: { insert }, thumbnails: { set: async () => ({}) }, captions: { insert: async () => ({}) } };
+      agent.getVideoStream = async () => ({ fixture: true });
+      agent.uploadThumbnail = async () => true;
+      return { agent, updates };
+    };
+
+    try {
+      process.env.UPLOAD_LOG_PATH = path.join(tempDir, 'logs', 'uploads.csv');
+      process.env.UPLOAD_LOG_TIMEZONE = 'Asia/Kolkata';
+
+      // Default lead: a video two hours out uploads now as private with publishAt.
+      delete process.env.UPLOAD_LEAD_MINUTES;
+      let requestBody = null;
+      const lead = makeAgent(async request => { requestBody = request.requestBody; return { data: { id: 'yt-lead' } }; });
+      const ahead = entry('lead', 120);
+      lead.agent.publishQueue = [ahead];
+      if (await lead.agent.processPublishQueue() !== 1) throw new Error('A video inside the upload lead window was not uploaded');
+      if (requestBody?.status?.privacyStatus !== 'private' || requestBody?.status?.publishAt !== ahead.publishTime) {
+        throw new Error('A lead upload was not sent as private with publishAt');
+      }
+      if (ahead.publishedAt !== ahead.publishTime || !ahead.metadata.uploadedAt || ahead.metadata.publishAt !== ahead.publishTime) {
+        throw new Error('A lead upload did not record its go-live time separately from the upload time');
+      }
+
+      // UPLOAD_LEAD_MINUTES=0 keeps the old upload-at-publish-time behavior.
+      process.env.UPLOAD_LEAD_MINUTES = '0';
+      const noLead = makeAgent(async () => { throw new Error('Must not upload before publish time without a lead'); });
+      noLead.agent.publishQueue = [entry('later', 120)];
+      if (await noLead.agent.processPublishQueue() !== 0) throw new Error('UPLOAD_LEAD_MINUTES=0 uploaded a future video early');
+
+      // quotaExceeded keeps the entry scheduled, defers it to the reset, and stops the batch.
+      delete process.env.UPLOAD_LEAD_MINUTES;
+      let inserts = 0;
+      const quota = makeAgent(async () => {
+        inserts++;
+        const error = new Error('The request cannot be completed because you have exceeded your quota.');
+        error.status = 403;
+        error.errors = [{ reason: 'quotaExceeded', domain: 'youtube.quota' }];
+        throw error;
+      });
+      const first = entry('quota-a', 60);
+      const second = entry('quota-b', 90);
+      quota.agent.publishQueue = [first, second];
+      await quota.agent.processPublishQueue();
+      if (inserts !== 1) throw new Error('Uploads continued after the YouTube quota was exhausted');
+      if (first.status !== 'scheduled' || second.status !== 'scheduled' || quota.updates.some(item => item.status === 'failed')) {
+        throw new Error('A quota-exhausted upload was marked failed instead of staying queued');
+      }
+      const retryAfter = new Date(first.metadata.quotaRetryAfter).getTime();
+      if (!(retryAfter > Date.now())) throw new Error('A quota-deferred upload has no future retry time');
+      await quota.agent.processPublishQueue();
+      if (inserts !== 2) throw new Error('The next queued video was not tried after the deferred one');
+      second.metadata.quotaRetryAfter = null;
+      first.metadata.quotaRetryAfter = new Date(Date.now() + 3600000).toISOString();
+      const before = inserts;
+      quota.agent.publishQueue = [first];
+      await quota.agent.processPublishQueue();
+      if (inserts !== before) throw new Error('A quota-deferred upload was retried before the quota reset');
+
+      // Quota resets at Pacific midnight (+5 minute margin), including across DST changes.
+      const resetCases = [
+        ['2026-12-01T06:00:00Z', '2026-12-01T08:05:00.000Z'],
+        ['2026-11-01T08:00:00Z', '2026-11-02T08:05:00.000Z'],
+        ['2026-03-08T12:00:00Z', '2026-03-09T07:05:00.000Z']
+      ];
+      for (const [now, expected] of resetCases) {
+        const actual = lead.agent.nextQuotaReset(new Date(now)).toISOString();
+        if (actual !== expected) throw new Error(`Quota reset for ${now} was ${actual}, expected ${expected}`);
+      }
+
+      const log = (await fs.readFile(process.env.UPLOAD_LOG_PATH, 'utf8')).trim().split('\n');
+      if (log[0] !== 'date_utc,slug,video_id,publish_at_local,privacy,synthetic_media,quota_units,status') {
+        throw new Error('The upload log header is wrong');
+      }
+      const scheduledRow = log.find(line => line.includes(',slug-lead,'));
+      if (!scheduledRow || !scheduledRow.includes(',yt-lead,') || !scheduledRow.includes('Asia/Kolkata,private,true,1650,scheduled')) {
+        throw new Error(`The scheduled upload was not logged correctly: ${scheduledRow}`);
+      }
+      if (!log.some(line => line.includes(',slug-quota-a,') && line.endsWith(',0,quota_deferred'))) {
+        throw new Error('The quota deferral was not logged');
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+
+    this.logger.info('Scheduled upload lead and quota deferral test completed successfully');
   }
 
   async testCredentialValidation() {
